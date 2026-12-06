@@ -1,0 +1,176 @@
+name: Windows Qt check
+
+on:
+  push:
+    branches:
+      - verify/windows-qt
+
+permissions:
+  contents: read
+
+jobs:
+  calculator:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt 6.8.2 for MSVC 2022
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install aqtinstall==3.3.0
+          $qtInstall = Join-Path $env:RUNNER_TEMP 'qt'
+          python -m aqt install-qt windows desktop 6.8.2 win64_msvc2022_64 -O $qtInstall
+          $qmake = Get-ChildItem $qtInstall -Recurse -Filter qmake.exe | Select-Object -First 1
+          if (-not $qmake) { throw 'Qt installation is missing qmake.exe' }
+          $qmake.Directory.FullName >> $env:GITHUB_PATH
+          "QT_ROOT=$($qmake.Directory.Parent.FullName)" >> $env:GITHUB_ENV
+          & $qmake.FullName -query QT_VERSION
+      - name: Build calculator and GUI checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          #include "mainwindow.h"
+          
+          #include <QApplication>
+          #include <QLabel>
+          #include <QLineEdit>
+          #include <QPushButton>
+          #include <cstdio>
+          
+          int main(int argc, char **argv)
+          {
+              QApplication app(argc, argv);
+              app.setStyle("Fusion");
+              MainWindow window;
+              window.show();
+              app.processEvents();
+          
+              const QString screenshotDir = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+              int checks = 0;
+              int failures = 0;
+              auto expect = [&](bool passed, const char *description) {
+                  ++checks;
+                  if (!passed) {
+                      ++failures;
+                      std::fprintf(stderr, "FAIL: %s\n", description);
+                  }
+              };
+              auto capture = [&](const char *name) {
+                  if (!screenshotDir.isEmpty()) {
+                      app.processEvents();
+                      expect(window.grab().save(screenshotDir + "/" + name), name);
+                  }
+              };
+          
+              auto *first = window.findChild<QLineEdit *>("firstEdit");
+              auto *second = window.findChild<QLineEdit *>("secondEdit");
+              auto *result = window.findChild<QLabel *>("resultLabel");
+              auto *error = window.findChild<QLabel *>("errorLabel");
+              auto *clear = window.findChild<QPushButton *>("clearButton");
+              if (!first || !second || !result || !error || !clear)
+                  return 2;
+          
+              capture("interface.png");
+          
+              auto run = [&](const char *a, const char *b, const char *action,
+                             const char *answer, const char *errorPart = "") {
+                  first->setText(QString::fromUtf8(a));
+                  second->setText(QString::fromUtf8(b));
+                  auto *button = window.findChild<QPushButton *>(action);
+                  if (!button) {
+                      expect(false, action);
+                      return;
+                  }
+                  button->click();
+                  const bool errorMatches = *errorPart
+                      ? error->text().contains(QString::fromUtf8(errorPart))
+                      : error->text().isEmpty();
+                  const bool matches = result->text() == QString::fromUtf8(answer) && errorMatches
+                      && first->text() == QString::fromUtf8(a) && second->text() == QString::fromUtf8(b);
+                  if (!matches)
+                      std::fprintf(stderr, "a=%s b=%s result=%s error=%s\n",
+                                   a, b, qPrintable(result->text()), qPrintable(error->text()));
+                  expect(matches, action);
+              };
+          
+              run("7", "2", "addButton", "9");
+              run("7", "2", "subtractButton", "5");
+              run("7", "2", "multiplyButton", "14");
+              run("7", "2", "divideButton", "3.5");
+              capture("fraction.png");
+              run("-7", "2", "addButton", "-5");
+              run("-7", "2", "subtractButton", "-9");
+              run("-7", "2", "multiplyButton", "-14");
+              run("-7", "2", "divideButton", "-3.5");
+              run("0", "9", "divideButton", "0");
+              run("5", "0", "divideButton", "", "Деление на ноль");
+              capture("division-by-zero.png");
+              run("0", "0", "divideButton", "", "Деление на ноль");
+              run("50000", "50000", "multiplyButton", "2500000000");
+              run("2147483647", "1", "addButton", "2147483648");
+              run("-2147483648", "1", "subtractButton", "-2147483649");
+              run("", "2", "addButton", "", "Заполните");
+              run("12a", "2", "addButton", "", "целое десятичное");
+              run("2147483648", "2", "addButton", "", "должно быть");
+              run("3", "2", "divideButton", "1.5");
+          
+              run("5", "0", "divideButton", "", "Деление на ноль");
+              run("5", "2", "divideButton", "2.5");
+              clear->click();
+              expect(first->text().isEmpty() && second->text().isEmpty()
+                  && result->text().isEmpty() && error->text().isEmpty(), "clear successful result");
+              run("5", "0", "divideButton", "", "Деление на ноль");
+              clear->click();
+              expect(first->text().isEmpty() && second->text().isEmpty()
+                  && result->text().isEmpty() && error->text().isEmpty(), "clear error");
+              run("2", "12a", "addButton", "", "Второе число");
+              run(" +2 ", "-3", "multiplyButton", "-6");
+              run("-2147483648", "-2147483648", "multiplyButton", "4611686018427387904");
+          
+              window.resize(320, 320);
+              app.processEvents();
+              expect(!first->geometry().intersects(second->geometry()), "input layout at compact size");
+              const auto *add = window.findChild<QPushButton *>("addButton");
+              const auto *subtract = window.findChild<QPushButton *>("subtractButton");
+              expect(add && subtract && !add->geometry().intersects(subtract->geometry()),
+                  "operations layout at compact size");
+          
+              std::printf("Checks: %d, failures: %d\n", checks, failures);
+              return failures == 0 ? 0 : 1;
+          }
+          '@ | Set-Content -Encoding utf8 -Path verify.cpp
+          @'
+
+          add_executable(VerifyCalculator verify.cpp mainwindow.cpp mainwindow.ui arithmetic.cpp)
+          target_link_libraries(VerifyCalculator PRIVATE Qt6::Widgets)
+          target_compile_options(VerifyCalculator PRIVATE /utf-8)
+          '@ | Add-Content -Encoding utf8 -Path CMakeLists.txt
+
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_PREFIX_PATH=$env:QT_ROOT"
+          cmake --build build --config Release --parallel
+      - name: Launch native calculator window
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = 'windows'
+          $app = Start-Process -FilePath (Resolve-Path 'build/Release/Practice05.exe') -PassThru
+          try {
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+              Start-Sleep -Milliseconds 250
+              $app.Refresh()
+              if ($app.HasExited) { throw "Calculator exited early with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne 0) { break }
+            }
+            if ($app.MainWindowHandle -eq 0) { throw 'Calculator main window was not found' }
+            Write-Host "Native Windows window opened successfully: $($app.MainWindowTitle)"
+            Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id -ErrorAction SilentlyContinue }
+          }
+      - name: Run calculator GUI cases
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          & 'build/Release/VerifyCalculator.exe'
